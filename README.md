@@ -7,9 +7,29 @@ trucks driving real dispatches across the map. Then switch to **Build** mode and
 design your own city: place buildings, rename ministries, or ask the built-in AI
 planner to draft a whole themed city for you.
 
-It is a **playground and visualizer** for agent routing, not a production agent
-framework — the department "agents" answer from the model's own knowledge and
-have no external tools, memory, or task execution (yet).
+The department "agents" **use real tools** — they search the web, read pages,
+and compute — then answer grounded in what they found, and every tool call is
+drawn as an action on that department's desk and in the mission trace. There is
+no cross-session memory or long-running task execution yet (that's the next
+milestone), but this is a working, tool-using agent city rather than a chatbot
+behind a map.
+
+## What the agents can actually do
+
+Each order is routed to a department whose minister may call these **keyless**
+tools before answering (no extra API keys, nothing stored server-side):
+
+| tool | what it does |
+|------|--------------|
+| `web_search` | keyless lookup via Wikipedia (full-text + summary), DuckDuckGo fallback |
+| `web_fetch`  | reads the text of a public `http(s)` page (private/loopback hosts are blocked) |
+| `calc`       | exact arithmetic (`+ - * / % ^`, parentheses) — no code execution |
+| `datetime`   | the current UTC date & time |
+
+The tool loop is **budget-bounded** to fit serverless limits: the common path is
+~2 model calls, so a slow model runs one tool round while a fast one
+(e.g. `gpt-4o-mini`) chains several — it never starts a call that would blow the
+60 s function cap.
 
 ## Bring your own model (nothing is stored server-side)
 

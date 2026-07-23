@@ -13,6 +13,7 @@
 import { randomUUID } from 'node:crypto';
 import { DEFAULT_REGISTRY } from './defaults.mjs';
 import { mergeCity, validateCityConfig, orphanDeptRefs } from './citypure.mjs';
+import { TOOL_SPECS, runTool, isToolName } from './tools.mjs';
 
 // --------------------------------------------------------- model provider ---
 export function badProvider(p) {
@@ -78,30 +79,64 @@ export function registryFor(citySkin) {
   return mergeCity(DEFAULT_REGISTRY, citySkin || null);
 }
 
+// Only accept a tool the triage step named if its required args are actually
+// present — otherwise let the minister choose args on its first turn instead of
+// wasting a round on a guaranteed "missing argument" error.
+function toolArgsReady(tool, args = {}) {
+  switch (tool) {
+    case 'datetime': return true;
+    case 'calc': return typeof args.expression === 'string' && args.expression.trim() !== '';
+    case 'web_search': return typeof args.query === 'string' && args.query.trim() !== '';
+    case 'web_fetch': return typeof args.url === 'string' && /^https?:\/\//i.test(args.url.trim());
+    default: return false;
+  }
+}
+
 // ------------------------------------------------------------- one mission ---
 // order_in -> route (the model picks a department) -> dispatch ->
-// minister_start -> thinking -> result -> deliver_out. Every event carries
-// the same missionId and a real timestamp, so the browser reconstructs a
-// true waterfall trace of how the order was handled.
+// minister_start -> [action (tool call) / thinking]* -> result -> deliver_out.
+// Every event carries the same missionId and a real timestamp, so the browser
+// reconstructs a true waterfall trace of how the order was handled — now
+// including the real tools the minister actually ran.
+//
+// LATENCY BUDGET (why the loop is bounded, not open-ended): gemma4:31b-cloud
+// is ~20-30s/model-call and Vercel Hobby hard-caps every function at 60s. So
+// the common path stays at ~2 model calls: the triage call MAY request the
+// first tool, and on a slow model the minister then makes a single answering
+// call. `CONTINUE_TOOLS_MS` only lets a fast provider (e.g. gpt-4o-mini) chain
+// further tools; `START_DEADLINE_MS` guarantees we never begin a model call
+// that could run past the 60s cap.
+const MAX_ROUNDS = 4;              // hard cap on tool rounds (fast providers)
+const CONTINUE_TOOLS_MS = 30000;   // only seek MORE tools while under this
+const START_DEADLINE_MS = 46000;   // never START a model call after this
+const TRIAGE_TIMEOUT = 25000;
+const MINISTER_TIMEOUT = 25000;
+const TOOL_TIMEOUT = 8000;
+
 export async function runMission(text, provider, citySkin) {
   const missionId = randomUUID();
   const registry = registryFor(citySkin);
   const events = [];
+  const t0 = Date.now();
   const emit = (type, fields = {}) => { events.push({ ts: Date.now(), type, missionId, ...fields }); };
 
   const deptList = registry.departments
     .map((d) => `- ${d.id}: ${d.name} — ${truncate(d.role || (d.absorbs || []).join('+'), 110)}`).join('\n');
+  const toolNames = TOOL_SPECS.map((t) => t.name).join(', ');
 
   emit('order_in', { source: 'session_input', text: truncate(text, 220) });
 
-  // step 1: routing — which building should own this order?
+  // step 1: triage — which building owns this, and does it obviously need a
+  // tool first? (Folding the first tool choice in here keeps the slow-model
+  // path at ~2 model calls total.)
   let dept = 'governor';
   let plan = '';
+  let firstTool = null;
   try {
     const raw = await chat([
-      { role: 'system', content: `You are ${registry.governor.minister || 'the Chief of Staff'} of ${registry.cityName}, a city of AI departments. Pick the ONE department best suited to an order. General questions with no clear owner go to "governor". Respond with ONLY JSON: {"dept": "<the department id, exactly as listed>", "plan": "<one short sentence on how it will be handled>"}\nDepartments (id: name — role):\n${deptList}` },
+      { role: 'system', content: `You are ${registry.governor.minister || 'the Chief of Staff'} of ${registry.cityName}, a city of AI departments. Pick the ONE department best suited to an order. General questions with no clear owner go to "governor". The chosen department can use tools (${toolNames}); if the order OBVIOUSLY needs one first (a fact to look up, a page to read, arithmetic, or the current date/time), name it. Respond with ONLY JSON: {"dept": "<department id, exactly as listed>", "plan": "<one short sentence>", "tool": "<one of ${toolNames}, or omit>", "args": { }}\nDepartments (id: name — role):\n${deptList}` },
       { role: 'user', content: text },
-    ], { json: true, timeoutMs: 30000, temperature: 0.2, provider });
+    ], { json: true, timeoutMs: TRIAGE_TIMEOUT, temperature: 0.2, provider });
     const j = parseJsonLoose(raw);
     const want = String(j.dept || '').trim().toLowerCase();
     const hit = registry.departments.find((d) => d.id.toLowerCase() === want)
@@ -109,29 +144,94 @@ export async function runMission(text, provider, citySkin) {
       || registry.departments.find((d) => want && (want.includes(d.id.toLowerCase()) || String(d.name).toLowerCase().includes(want)));
     if (hit) dept = hit.id;
     plan = truncate(j.plan, 160);
+    const wantTool = String(j.tool || '').trim();
+    const wantArgs = (j.args && typeof j.args === 'object') ? j.args : {};
+    if (wantTool && isToolName(wantTool) && toolArgsReady(wantTool, wantArgs)) firstTool = { tool: wantTool, args: wantArgs };
   } catch { /* routing is cosmetic — the governor handles strays */ }
 
   emit('route', { dept, via: 'triage' });
   if (dept !== 'governor') emit('dispatch', { from: 'governor', to: dept, text: plan || truncate(text, 120) });
   emit('minister_start', { dept });
 
-  // step 2: the department answers
+  // step 2: the department answers, using tools as needed
   const entry = registry.departments.find((d) => d.id === dept) || registry.governor;
   let reply;
   try {
-    reply = await chat([
-      { role: 'system', content: `You are ${entry.minister || 'the Minister'} of the ${entry.name} in ${registry.cityName}. Answer the Governor's order helpfully and concisely (a short paragraph or tight list). You have no external tools — answer from knowledge; say so plainly if the order needs live data you don't have.` },
-      { role: 'user', content: text },
-    ], { timeoutMs: 45000, provider });
+    reply = await ministerAnswer({ text, dept, entry, registry, provider, emit, t0, firstTool });
   } catch (err) {
     emit('result', { dept, text: `failed: ${truncate(err.message, 140)}` });
     return { reply: null, events, error: err.message };
   }
 
-  emit('thinking', { dept, text: truncate(reply, 200) });
   emit('result', { dept, text: truncate(reply, 200) });
   emit('deliver_out', { channel: 'web', text: truncate(reply, 220) });
   return { reply, events };
+}
+
+// The minister's tool-use loop. Returns the final natural-language answer and
+// emits an `action` event for every tool it actually runs (that is what lights
+// up the department's desk and the mission trace). Bounded by MAX_ROUNDS and
+// the wall-clock guards above so it always fits the serverless budget.
+async function ministerAnswer({ text, dept, entry, registry, provider, emit, t0, firstTool }) {
+  const toolDoc = TOOL_SPECS.map((t) => `- ${t.name}: use to ${t.when}. args: ${t.args}`).join('\n');
+  const sys = `You are ${entry.minister || 'the Minister'} of the ${entry.name} in ${registry.cityName}. Handle the Governor's order helpfully and concisely.
+
+You may use tools to get REAL information before answering — do not guess at facts, math, live data, or the contents of a web page when a tool can get them. Tools:
+${toolDoc}
+
+Reply with ONLY a single JSON object, nothing else:
+- To use a tool: {"tool": "<name>", "args": { ... }, "thought": "<optional short note on why>"}
+- When ready to answer: {"final": "<your answer to the Governor — a short paragraph or a tight list>"}
+Never invent tool output. Base your final answer on the observations you received.`;
+
+  const messages = [{ role: 'system', content: sys }, { role: 'user', content: text }];
+  let pending = firstTool;
+  const gathered = [];
+
+  for (let round = 0; round < MAX_ROUNDS; round++) {
+    // run any pending tool first and feed the observation back
+    if (pending && isToolName(pending.tool)) {
+      const res = await runTool(pending.tool, pending.args || {}, { signal: AbortSignal.timeout(TOOL_TIMEOUT) });
+      emit('action', { dept, tool: pending.tool, text: res.summary });
+      gathered.push(res);
+      messages.push({ role: 'user', content: `Observation from ${pending.tool}: ${res.detail}\n\nIf you can now answer, reply {"final": "..."}. Otherwise use another tool.` });
+      pending = null;
+    }
+
+    // no time left to safely start another model call → answer from what we have
+    if (Date.now() - t0 > START_DEADLINE_MS) return synthFromTools(gathered);
+
+    const allowTools = (Date.now() - t0 < CONTINUE_TOOLS_MS) && round < MAX_ROUNDS - 1;
+    const askMessages = allowTools ? messages
+      : [...messages, { role: 'user', content: 'Do not use any more tools. Reply now with ONLY {"final": "<your best answer>"}.' }];
+
+    const raw = await chat(askMessages, { json: true, timeoutMs: MINISTER_TIMEOUT, temperature: 0.4, provider });
+    let j;
+    try { j = parseJsonLoose(raw); } catch { j = { final: raw }; }
+
+    const final = j && j.final != null ? String(j.final).trim() : '';
+    if (final) return final;
+
+    if (allowTools && j && j.tool && isToolName(String(j.tool).trim())) {
+      if (j.thought) emit('thinking', { dept, text: truncate(j.thought, 200) });
+      pending = { tool: String(j.tool).trim(), args: (j.args && typeof j.args === 'object') ? j.args : {} };
+      messages.push({ role: 'assistant', content: JSON.stringify({ tool: j.tool, args: j.args || {} }) });
+      continue;
+    }
+
+    // not a final and not a usable tool request → take whatever prose we got
+    const salvage = (j && (j.answer || j.text || j.response)) || (typeof raw === 'string' ? raw.trim() : '');
+    if (salvage) return String(salvage).trim();
+  }
+  return synthFromTools(gathered);
+}
+
+// Last-resort answer built WITHOUT a model call (used only when the wall-clock
+// budget is spent), so a mission never dies silently or blows the 60s cap.
+function synthFromTools(gathered) {
+  const good = gathered.filter((g) => g && g.ok);
+  if (good.length) return `Here is what I gathered:\n${good.map((g) => `• ${g.detail}`).join('\n')}`.slice(0, 1200);
+  return 'I ran out of time to complete this within the response budget. Please try a more specific order, or a faster model provider.';
 }
 
 // ------------------------------------------------------------ city planner ---

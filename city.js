@@ -1235,7 +1235,9 @@ document.addEventListener('keydown', (e) => {
 // how long delivery took — built entirely from real timestamps, no mockups.
 const TRACE_LABEL = {
   order_in: 'order received', route: 'routed', dispatch: 'dispatched',
-  minister_start: 'minister starts', thinking: 'thinking', result: 'result', deliver_out: 'delivered',
+  minister_start: 'minister starts', action: 'tool call', thinking: 'thinking',
+  progress: 'checkpoint', worker_start: 'worker in', minister_report: 'report',
+  result: 'result', deliver_out: 'delivered',
 };
 function fmtMs(ms) {
   if (ms < 1000) return `${Math.round(ms)}ms`;
